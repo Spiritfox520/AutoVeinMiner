@@ -1,0 +1,28 @@
+
+{
+	"schemaVersion": 1,
+	"id": "autoveinminer",
+	"version": "${version}",
+	"name": "AutoVeinMiner",
+	"description": "A Minecraft Fabric mod that automatically breaks connected ores and logs. Supports vanilla tool requirements, enchantments, and automatic item collection.",
+	"authors": [
+		"Spiritfox"
+	],
+	"license": "CC0-1.0",
+	"icon": "assets/autoveinminer/icon.png",
+	"environment": "*",
+	"entrypoints": {
+		"main": [
+			"com.example.autoveinminer.AutoVeinMiner"
+		],
+		"client": [
+			"com.example.autoveinminer.client.AutoVeinMinerClient"
+		]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.4",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
