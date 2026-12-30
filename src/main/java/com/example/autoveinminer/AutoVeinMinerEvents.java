@@ -5,15 +5,16 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.phys.AABB;
 
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -27,7 +28,6 @@ public final class AutoVeinMinerEvents {
     private static final Set<UUID> BREAKING =
             ConcurrentHashMap.newKeySet();
 
-    // 等待服务端 Tick 结束后收集的掉落物任务。
     private static final List<PendingCollection> COLLECTIONS =
             new ArrayList<>();
 
@@ -36,7 +36,6 @@ public final class AutoVeinMinerEvents {
 
     public static void register() {
 
-        // 玩家开始挖掘时，记录扫描结果和附近已有的掉落物。
         PlayerBlockBreakEvents.BEFORE.register(
                 (world, player, pos, state, blockEntity) -> {
 
@@ -58,8 +57,7 @@ public final class AutoVeinMinerEvents {
                         PENDING.remove(playerId);
                         return true;
                     }
-                    // 遵循原版正确工具判定。
-                    // 不要求正确工具的方块允许空手触发。
+
                     if (state.requiresCorrectToolForDrops()
                             && !serverPlayer.hasCorrectToolForDrops(state)) {
 
@@ -67,15 +65,10 @@ public final class AutoVeinMinerEvents {
                         return true;
                     }
 
-                    List<BlockPos> blocks = VeinScanner.scan(
-                            world,
-                            pos
-                    );
+                    List<BlockPos> blocks = VeinScanner.scan(world, pos);
 
-                    Set<UUID> existingDrops = snapshotNearbyDrops(
-                            serverPlayer,
-                            pos
-                    );
+                    Set<UUID> existingDrops =
+                            snapshotNearbyDrops(serverPlayer, pos);
 
                     PENDING.put(
                             playerId,
@@ -86,7 +79,6 @@ public final class AutoVeinMinerEvents {
                 }
         );
 
-        // 方块成功破坏后，安排掉落物收集和连锁破坏。
         PlayerBlockBreakEvents.AFTER.register(
                 (world, player, pos, state, blockEntity) -> {
 
@@ -96,7 +88,6 @@ public final class AutoVeinMinerEvents {
 
                     UUID playerId = serverPlayer.getUUID();
 
-                    // 连锁破坏触发的内部事件由外层统一处理。
                     if (BREAKING.contains(playerId)) {
                         return;
                     }
@@ -107,7 +98,6 @@ public final class AutoVeinMinerEvents {
                         return;
                     }
 
-                    // 原始方块掉落物延迟收集。
                     scheduleCollection(
                             serverPlayer,
                             pos,
@@ -134,7 +124,6 @@ public final class AutoVeinMinerEvents {
 
                         for (BlockPos target : blocks) {
 
-                            // 起始方块已经正常破坏。
                             if (target.equals(pos)) {
                                 continue;
                             }
@@ -150,17 +139,78 @@ public final class AutoVeinMinerEvents {
                                 continue;
                             }
 
-                            // 破坏前记录附近已有掉落物。
-                            Set<UUID> existingDrops = snapshotNearbyDrops(
+                            ItemStack tool = serverPlayer.getMainHandItem();
+
+                            var toolComponent =
+                                    tool.get(DataComponents.TOOL);
+
+                            int damagePerBlock = toolComponent == null
+                                    ? -1
+                                    : toolComponent.damagePerBlock();
+
+                            logToolState(
+                                    "破坏前",
                                     serverPlayer,
-                                    target
+                                    target,
+                                    tool,
+                                    damagePerBlock
                             );
 
-                            if (serverPlayer.gameMode.destroyBlock(target)) {
+                            // 耐久保护：
+                            // 工具剩余耐久不超过 2 点时，停止连锁破坏。
+                            // 空手和不可损坏物品不受此判断限制。
+                            if (tool.isDamageableItem()
+                                    && tool.getDamageValue()
+                                    >= tool.getMaxDamage() - 2) {
 
+                                AutoVeinMiner.LOGGER.info(
+                                        "[耐久诊断] 工具剩余耐久不足，停止连锁。玩家={}, 当前耐久={}, 最大耐久={}",
+                                        serverPlayer.getName().getString(),
+                                        tool.getMaxDamage() - tool.getDamageValue(),
+                                        tool.getMaxDamage()
+                                );
+
+                                break;
+                            }
+
+                            Set<UUID> existingDrops =
+                                    snapshotNearbyDrops(serverPlayer, target);
+
+                            boolean success =
+                                    serverPlayer.gameMode.destroyBlock(target);
+
+                            ItemStack afterTool =
+                                    serverPlayer.getMainHandItem();
+
+                            AutoVeinMiner.LOGGER.info(
+                                    "[耐久诊断] 破坏后：方块={}, 破坏成功={}, " +
+                                            "主手物品={}, 是否为空={}, 当前耐久={}, 最大耐久={}, " +
+                                            "是否已损坏={}, 物品数量={}",
+                                    target,
+                                    success,
+                                    afterTool.getItem(),
+                                    afterTool.isEmpty(),
+                                    afterTool.isDamageableItem()
+                                            ? afterTool.getDamageValue() : -1,
+                                    afterTool.getMaxDamage(),
+                                    afterTool.isBroken(),
+                                    afterTool.getCount()
+                            );
+
+                            // 只有原本手持物品不为空，且破坏后物品消失，
+                            // 才认为工具因耐久耗尽而损坏。
+                            if (!tool.isEmpty() && afterTool.isEmpty()) {
+                                AutoVeinMiner.LOGGER.error(
+                                        "[耐久诊断] 主手物品已经消失！方块坐标={}, 破坏成功={}",
+                                        target,
+                                        success
+                                );
+                                break;
+                            }
+
+                            if (success) {
                                 broken++;
 
-                                // 连锁方块也延迟到 Tick 结束后收集。
                                 scheduleCollection(
                                         serverPlayer,
                                         target,
@@ -183,7 +233,6 @@ public final class AutoVeinMinerEvents {
                 }
         );
 
-        // 在服务端 Tick 结束时处理待收集任务。
         ServerTickEvents.END_SERVER_TICK.register(
                 AutoVeinMinerEvents::processCollections
         );
@@ -193,14 +242,33 @@ public final class AutoVeinMinerEvents {
         );
     }
 
-    /**
-     * 记录指定方块附近已经存在的掉落物 UUID。
-     */
+    private static void logToolState(
+            String stage,
+            ServerPlayer player,
+            BlockPos pos,
+            ItemStack tool,
+            int damagePerBlock
+    ) {
+        AutoVeinMiner.LOGGER.info(
+                "[耐久诊断] {}：玩家={}, 方块={}, 物品={}, 可损坏={}, " +
+                        "当前耐久={}, 最大耐久={}, 每方块消耗={}, 下一次是否损坏={}, 数量={}",
+                stage,
+                player.getName().getString(),
+                pos,
+                tool.getItem(),
+                tool.isDamageableItem(),
+                tool.isDamageableItem() ? tool.getDamageValue() : -1,
+                tool.getMaxDamage(),
+                damagePerBlock,
+                tool.nextDamageWillBreak(),
+                tool.getCount()
+        );
+    }
+
     private static Set<UUID> snapshotNearbyDrops(
             ServerPlayer player,
             BlockPos pos
     ) {
-
         AABB area = new AABB(pos).inflate(0.25);
 
         List<ItemEntity> items = player.level().getEntitiesOfClass(
@@ -219,15 +287,11 @@ public final class AutoVeinMinerEvents {
         return result;
     }
 
-    /**
-     * 添加一个延迟收集任务。
-     */
     private static void scheduleCollection(
             ServerPlayer player,
             BlockPos pos,
             Set<UUID> existingDrops
     ) {
-
         COLLECTIONS.add(
                 new PendingCollection(
                         player,
@@ -237,9 +301,6 @@ public final class AutoVeinMinerEvents {
         );
     }
 
-    /**
-     * 在服务端 Tick 结束时处理所有待收集任务。
-     */
     private static void processCollections(MinecraftServer server) {
 
         if (COLLECTIONS.isEmpty()) {
@@ -265,16 +326,11 @@ public final class AutoVeinMinerEvents {
         }
     }
 
-    /**
-     * 只收集本次破坏后新生成的掉落物。
-     * 优先放入背包，背包放不下的部分留在玩家脚下。
-     */
     private static void collectNearbyDrops(
             ServerPlayer player,
             BlockPos pos,
             Set<UUID> existingDrops
     ) {
-
         AABB area = new AABB(pos).inflate(0.25);
 
         List<ItemEntity> items = player.level().getEntitiesOfClass(
@@ -288,7 +344,6 @@ public final class AutoVeinMinerEvents {
                 continue;
             }
 
-            // 不处理破坏前就已经存在的掉落物。
             if (existingDrops.contains(itemEntity.getUUID())) {
                 continue;
             }
@@ -300,7 +355,6 @@ public final class AutoVeinMinerEvents {
                 continue;
             }
 
-            // 尝试放入玩家背包。
             player.getInventory().add(stack);
 
             if (stack.isEmpty()) {
@@ -309,7 +363,6 @@ public final class AutoVeinMinerEvents {
 
             } else {
 
-                // 背包放不下的剩余物品保留在地面。
                 itemEntity.setItem(stack);
 
                 itemEntity.setPos(
